@@ -2,53 +2,60 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Passkey sign / verify</title>
+<title>Sign data with a passkey</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
-  body { font: 14px/1.5 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
-  h1 { font-size: 1.3rem; } h2 { font-size: 1rem; margin-top: 2rem; border-top: 1px solid #ddd; padding-top: 1rem; }
-  textarea, input, select { width: 100%; box-sizing: border-box; font: 12px/1.4 ui-monospace, monospace; padding: .5rem; }
-  textarea { min-height: 7rem; }
-  button { padding: .45rem .9rem; margin: .5rem .5rem .5rem 0; cursor: pointer; }
-  label { display: block; margin-top: .6rem; font-weight: 600; }
-  .muted { color: #666; font-size: 12px; }
-  ul { list-style: none; padding: 0; } li { padding: .15rem 0; font-family: ui-monospace, monospace; font-size: 12px; }
-  .ok::before { content: "PASS  "; color: #0a7a2f; } .bad::before { content: "FAIL  "; color: #b00020; } .warn::before { content: "WARN  "; color: #9a6700; }
-  #verdict { font-weight: 700; }
-</style>
+<link rel="stylesheet" href="../assets/site.css">
 </head>
 <body>
-<h1>Passkey sign / verify</h1>
-<p class="muted">Serve over https or http://localhost (not file://). Verification is pure WebCrypto and works on any origin.</p>
+<main>
+  <a class="crumb" href="../">Web trust examples</a>
+  <h1>Sign data with a passkey</h1>
+  <p class="lede">A passkey signs a challenge. Make the challenge the hash of your data and the result is a proof anyone can check with the public key. Signing needs https or localhost; verifying works anywhere.</p>
 
-<h2>1. Passkey</h2>
-<label>Name for a new passkey</label>
-<input id="pkname" value="demo">
-<button id="register">Create passkey</button>
-<label>Passkey to sign with</label>
-<select id="which"></select>
-<label>Credential public key (SPKI, base64url) — give this to verifiers out of band</label>
-<input id="pubkey" readonly>
-<div id="regStatus" class="muted"></div>
+  <ol class="steps">
+    <li class="step">
+      <h2>Choose a passkey</h2>
+      <p class="hint">Create one here, or pick a passkey you already saved for this site.</p>
+      <label for="pkname">Name for a new passkey</label>
+      <div class="row">
+        <input id="pkname" class="plain" value="demo">
+        <button id="register">Create passkey</button>
+      </div>
+      <p id="regStatus" class="status" role="status"></p>
+      <label for="which">Passkey to sign with</label>
+      <select id="which"></select>
+      <label for="pubkey">Public key (SPKI, base64url)</label>
+      <input id="pubkey" readonly placeholder="Shown for passkeys created on this page">
+      <p class="hint">Verifiers need this from a channel they trust. It is only available when the passkey is created.</p>
+    </li>
 
-<h2>2. Sign</h2>
-<label>Payload (signed byte-for-byte)</label>
-<textarea id="payload">{ "foo": "bar" }</textarea>
-<button id="sign">Sign with passkey</button>
-<label>Proof bundle</label>
-<textarea id="proof" readonly></textarea>
-<div id="signStatus" class="muted"></div>
+    <li class="step">
+      <h2>Sign a payload</h2>
+      <label for="payload">Payload</label>
+      <textarea id="payload">{ "foo": "bar" }</textarea>
+      <p class="hint">Signed byte for byte, so whitespace counts.</p>
+      <button id="sign">Sign payload</button>
+      <p id="signStatus" class="status" role="status"></p>
+      <label for="proof">Proof</label>
+      <textarea id="proof" readonly placeholder="The signed proof appears here"></textarea>
+    </li>
 
-<h2>3. Verify</h2>
-<label>Proof bundle (paste)</label>
-<textarea id="verifyIn"></textarea>
-<label>Pinned public key (optional; without it the bundle's own key is used, which proves nothing about who signed)</label>
-<input id="pinned">
-<label>Expected RP ID (optional; defaults to the hostname of the signed origin)</label>
-<input id="rpid">
-<button id="verify">Verify</button>
-<div id="verdict"></div>
-<ul id="checks"></ul>
+    <li class="step">
+      <h2>Verify a proof</h2>
+      <label for="verifyIn">Proof</label>
+      <textarea id="verifyIn" placeholder="Paste a proof"></textarea>
+      <label for="pinned">Pinned public key (optional)</label>
+      <input id="pinned">
+      <p class="hint">Without it, the key inside the proof is used, which shows the proof is consistent but not who signed it.</p>
+      <label for="rpid">Expected RP ID (optional)</label>
+      <input id="rpid" placeholder="Defaults to the hostname of the signing origin">
+      <button id="verify">Verify proof</button>
+      <p id="verifyStatus" class="status" role="status"></p>
+      <div id="verdict" class="stamp" role="status"></div>
+      <ul id="checks" class="checks"></ul>
+    </li>
+  </ol>
+</main>
 
 <script>
 // <core>
@@ -107,6 +114,9 @@ async function verifyProof(p, { trustedKey, rpId } = {}) {
 // </core>
 
 const $ = id => document.getElementById(id);
+const say = (id, text, error = false) => { $(id).textContent = text; $(id).classList.toggle('error', error); };
+const explain = e => e.name === 'NotAllowedError' ? 'Passkey prompt was cancelled or blocked. Open this page in its own tab over https or localhost and try again.' : e.message;
+if (!window.PublicKeyCredential) say('regStatus', 'This browser or context does not support passkeys. Verifying still works.', true);
 // Known credentials: { [credentialId]: { publicKey, name } }. The public key is only
 // obtainable at creation, so this map is the page's only record of it.
 const store = {
@@ -148,8 +158,8 @@ $('register').onclick = async () => {
     creds[id] = { publicKey: b64u.enc(c.response.getPublicKey()), name };
     store.set(creds);
     renderCreds(id);
-    $('regStatus').textContent = 'Registered credential ' + id;
-  } catch (e) { $('regStatus').textContent = 'Error: ' + e.message; }
+    say('regStatus', 'Created passkey ' + id);
+  } catch (e) { say('regStatus', explain(e), true); }
 };
 
 $('sign').onclick = async () => {
@@ -175,23 +185,27 @@ $('sign').onclick = async () => {
       signature: b64u.enc(a.response.signature),
     };
     $('proof').value = $('verifyIn').value = JSON.stringify(proof, null, 2);
-    $('signStatus').textContent = known ? 'Signed.'
-      : 'Signed, but this page has no public key for that passkey (it is only available at creation). The verifier must supply a pinned key.';
-  } catch (e) { $('signStatus').textContent = 'Error: ' + e.message; }
+    say('signStatus', known ? 'Signed. The proof is also filled in below for verifying.'
+      : 'Signed, but this page has no public key for that passkey (it is only available at creation). The verifier must supply a pinned key.');
+  } catch (e) { say('signStatus', explain(e), true); }
 };
 
 $('verify').onclick = async () => {
-  const list = $('checks'); list.replaceChildren(); $('verdict').textContent = '';
+  const list = $('checks'); list.replaceChildren(); $('verdict').textContent = ''; say('verifyStatus', '');
   try {
     const r = await verifyProof(JSON.parse($('verifyIn').value), { trustedKey: $('pinned').value, rpId: $('rpid').value.trim() });
     for (const c of r.checks) {
       const li = document.createElement('li');
       li.className = c.ok === null ? 'warn' : c.ok ? 'ok' : 'bad';
-      li.textContent = c.name + (c.detail ? '  (' + c.detail + ')' : '');
+      const body = document.createElement('span');
+      body.textContent = c.name;
+      if (c.detail) { const d = document.createElement('small'); d.textContent = c.detail; body.append(d); }
+      li.append(body);
       list.append(li);
     }
+    $('verdict').className = 'stamp ' + (r.valid ? 'valid' : 'invalid');
     $('verdict').textContent = r.valid ? 'VALID' : 'INVALID';
-  } catch (e) { $('verdict').textContent = 'Error: ' + e.message; }
+  } catch (e) { say('verifyStatus', 'Could not read that proof: ' + e.message, true); }
 };
 </script>
 </body>
