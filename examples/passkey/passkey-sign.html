@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Passkey sign / verify</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+  h1 { font-size: 1.3rem; } h2 { font-size: 1rem; margin-top: 2rem; border-top: 1px solid #ddd; padding-top: 1rem; }
+  textarea, input, select { width: 100%; box-sizing: border-box; font: 12px/1.4 ui-monospace, monospace; padding: .5rem; }
+  textarea { min-height: 7rem; }
+  button { padding: .45rem .9rem; margin: .5rem .5rem .5rem 0; cursor: pointer; }
+  label { display: block; margin-top: .6rem; font-weight: 600; }
+  .muted { color: #666; font-size: 12px; }
+  ul { list-style: none; padding: 0; } li { padding: .15rem 0; font-family: ui-monospace, monospace; font-size: 12px; }
+  .ok::before { content: "PASS  "; color: #0a7a2f; } .bad::before { content: "FAIL  "; color: #b00020; } .warn::before { content: "WARN  "; color: #9a6700; }
+  #verdict { font-weight: 700; }
+</style>
+</head>
+<body>
+<h1>Passkey sign / verify</h1>
+<p class="muted">Serve over https or http://localhost (not file://). Verification is pure WebCrypto and works on any origin.</p>
+
+<h2>1. Passkey</h2>
+<label>Name for a new passkey</label>
+<input id="pkname" value="demo">
+<button id="register">Create passkey</button>
+<label>Passkey to sign with</label>
+<select id="which"></select>
+<label>Credential public key (SPKI, base64url) — give this to verifiers out of band</label>
+<input id="pubkey" readonly>
+<div id="regStatus" class="muted"></div>
+
+<h2>2. Sign</h2>
+<label>Payload (signed byte-for-byte)</label>
+<textarea id="payload">{ "foo": "bar" }</textarea>
+<button id="sign">Sign with passkey</button>
+<label>Proof bundle</label>
+<textarea id="proof" readonly></textarea>
+<div id="signStatus" class="muted"></div>
+
+<h2>3. Verify</h2>
+<label>Proof bundle (paste)</label>
+<textarea id="verifyIn"></textarea>
+<label>Pinned public key (optional; without it the bundle's own key is used, which proves nothing about who signed)</label>
+<input id="pinned">
+<label>Expected RP ID (optional; defaults to the hostname of the signed origin)</label>
+<input id="rpid">
+<button id="verify">Verify</button>
+<div id="verdict"></div>
+<ul id="checks"></ul>
+
+<script>
+// <core>
+const enc = new TextEncoder();
+const b64u = {
+  enc: buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+  dec: s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)),
+};
+const sha256 = async d => new Uint8Array(await crypto.subtle.digest('SHA-256', d));
+const concat = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a); o.set(b, a.length); return o; };
+const eq = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+// WebAuthn ES256 signatures are ASN.1 DER; WebCrypto wants raw r||s.
+function derToRaw(der) {
+  let o = 0;
+  if (der[o++] !== 0x30) throw new Error('bad DER signature');
+  const l = der[o++]; if (l & 0x80) o += l & 0x7f;
+  const int = () => {
+    if (der[o++] !== 0x02) throw new Error('bad DER integer');
+    const len = der[o++]; let v = der.slice(o, o + len); o += len;
+    while (v.length > 32 && v[0] === 0) v = v.slice(1);
+    const out = new Uint8Array(32); out.set(v, 32 - v.length); return out;
+  };
+  const r = int(), s = int();
+  return concat(r, s);
+}
+
+async function verifyProof(p, { trustedKey, rpId } = {}) {
+  const checks = [];
+  const add = (name, ok, detail = '') => checks.push({ name, ok, detail });
+  const cdj = b64u.dec(p.clientDataJSON), ad = b64u.dec(p.authenticatorData), sig = b64u.dec(p.signature);
+  const cd = JSON.parse(new TextDecoder().decode(cdj));
+
+  add('clientData.type is webauthn.get', cd.type === 'webauthn.get', cd.type);
+  add('challenge == SHA-256(payload)', cd.challenge === b64u.enc(await sha256(enc.encode(p.payload))));
+
+  const rp = rpId || new URL(cd.origin).hostname;
+  add('rpIdHash matches RP ID', eq(ad.slice(0, 32), await sha256(enc.encode(rp))), `rpId=${rp} origin=${cd.origin}`);
+  add('user present (UP)', !!(ad[32] & 0x01));
+  add('user verified (UV)', !!(ad[32] & 0x04));
+
+  const keyB64 = (trustedKey || '').trim() || p.publicKey;
+  if (trustedKey && trustedKey.trim()) add('bundle key matches pinned key', !p.publicKey || p.publicKey === trustedKey.trim());
+  else add('public key pinned', null, 'using self-asserted key from bundle');
+
+  let sigOk = false;
+  try {
+    const key = await crypto.subtle.importKey('spki', b64u.dec(keyB64), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+    const signed = concat(ad, await sha256(cdj));
+    sigOk = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, derToRaw(sig), signed);
+    add('signature valid', sigOk);
+  } catch (e) { add('signature valid', false, e.message); }
+
+  return { valid: checks.every(c => c.ok !== false), checks };
+}
+// </core>
+
+const $ = id => document.getElementById(id);
+// Known credentials: { [credentialId]: { publicKey, name } }. The public key is only
+// obtainable at creation, so this map is the page's only record of it.
+const store = {
+  get() {
+    try {
+      const m = JSON.parse(localStorage.getItem('pk-demo-creds') || '{}');
+      const old = JSON.parse(localStorage.getItem('pk-demo') || 'null'); // previous single-credential format
+      if (old && !m[old.id]) m[old.id] = { publicKey: old.publicKey, name: 'demo' };
+      return m;
+    } catch { return {}; }
+  },
+  set(v) { try { localStorage.setItem('pk-demo-creds', JSON.stringify(v)); } catch {} },
+};
+let creds = store.get();
+
+function renderCreds(selected = '') {
+  const sel = $('which');
+  sel.replaceChildren(new Option('Any saved passkey (browser picker)', ''));
+  for (const [id, c] of Object.entries(creds)) sel.add(new Option(`${c.name}  ${id.slice(0, 12)}…`, id));
+  sel.value = selected in creds ? selected : '';
+  $('pubkey').value = creds[sel.value]?.publicKey || '';
+}
+$('which').onchange = () => { $('pubkey').value = creds[$('which').value]?.publicKey || ''; };
+renderCreds(Object.keys(creds).at(-1));
+
+$('register').onclick = async () => {
+  try {
+    const name = $('pkname').value.trim() || 'demo';
+    const c = await navigator.credentials.create({ publicKey: {
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      rp: { name: 'Passkey sign demo', id: location.hostname },
+      user: { id: crypto.getRandomValues(new Uint8Array(16)), name, displayName: name },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }], // ES256
+      // residentKey required => discoverable, so it shows up in the browser picker later
+      authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+    }});
+    if (c.response.getPublicKeyAlgorithm() !== -7) throw new Error('authenticator did not return ES256');
+    const id = b64u.enc(c.rawId);
+    creds[id] = { publicKey: b64u.enc(c.response.getPublicKey()), name };
+    store.set(creds);
+    renderCreds(id);
+    $('regStatus').textContent = 'Registered credential ' + id;
+  } catch (e) { $('regStatus').textContent = 'Error: ' + e.message; }
+};
+
+$('sign').onclick = async () => {
+  try {
+    const payload = $('payload').value;
+    const chosen = $('which').value;
+    const a = await navigator.credentials.get({ publicKey: {
+      challenge: await sha256(enc.encode(payload)),
+      rpId: location.hostname,
+      // empty list => browser shows its own picker of saved passkeys for this RP ID
+      allowCredentials: chosen ? [{ type: 'public-key', id: b64u.dec(chosen) }] : [],
+      userVerification: 'required',
+    }});
+    const id = b64u.enc(a.rawId);
+    const known = creds[id];
+    if (known) renderCreds(id);
+    const proof = {
+      payload,
+      credentialId: id,
+      publicKey: known ? known.publicKey : null,
+      clientDataJSON: b64u.enc(a.response.clientDataJSON),
+      authenticatorData: b64u.enc(a.response.authenticatorData),
+      signature: b64u.enc(a.response.signature),
+    };
+    $('proof').value = $('verifyIn').value = JSON.stringify(proof, null, 2);
+    $('signStatus').textContent = known ? 'Signed.'
+      : 'Signed, but this page has no public key for that passkey (it is only available at creation). The verifier must supply a pinned key.';
+  } catch (e) { $('signStatus').textContent = 'Error: ' + e.message; }
+};
+
+$('verify').onclick = async () => {
+  const list = $('checks'); list.replaceChildren(); $('verdict').textContent = '';
+  try {
+    const r = await verifyProof(JSON.parse($('verifyIn').value), { trustedKey: $('pinned').value, rpId: $('rpid').value.trim() });
+    for (const c of r.checks) {
+      const li = document.createElement('li');
+      li.className = c.ok === null ? 'warn' : c.ok ? 'ok' : 'bad';
+      li.textContent = c.name + (c.detail ? '  (' + c.detail + ')' : '');
+      list.append(li);
+    }
+    $('verdict').textContent = r.valid ? 'VALID' : 'INVALID';
+  } catch (e) { $('verdict').textContent = 'Error: ' + e.message; }
+};
+</script>
+</body>
+</html>
